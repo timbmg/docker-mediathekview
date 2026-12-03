@@ -34,11 +34,11 @@ RUN set -eu; \
 # Favicons for the web UI. The PNGs are architecture-independent, so this also
 # runs natively. Keep this base image in sync with the final stage (Dependabot
 # bumps both).
-FROM --platform=$BUILDPLATFORM jlesage/baseimage-gui:debian-13-v4.14.0 AS icons
+FROM --platform=$BUILDPLATFORM jlesage/baseimage-gui:debian-13-v4.15.1 AS icons
 COPY --from=download /tmp/icon.png /tmp/icon.png
 RUN install_app_icon.sh /tmp/icon.png
 
-FROM jlesage/baseimage-gui:debian-13-v4.14.0
+FROM jlesage/baseimage-gui:debian-13-v4.15.1
 ARG MEDIATHEKVIEW_VERSION
 
 # ffmpeg handles HLS downloads and VLC playback; MediathekView's first-run
