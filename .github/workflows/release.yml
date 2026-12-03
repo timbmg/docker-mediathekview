@@ -1,0 +1,217 @@
+name: Release
+
+on:
+  # GitHub can't notify us about tags in a repo we don't own, so poll.
+  schedule:
+    - cron: "17 */3 * * *"
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - Dockerfile
+      - rootfs/**
+      - .github/workflows/release.yml
+  pull_request:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.ref || 'main' }}
+  cancel-in-progress: false
+
+env:
+  UPSTREAM_REPO: mediathekview/MediathekView
+  DOWNLOAD_URL: https://download.mediathekview.de/stabil
+  IMAGE: ghcr.io/${{ github.repository }}
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      version: ${{ steps.check.outputs.version }}
+      bump: ${{ steps.check.outputs.bump }}
+      build: ${{ steps.check.outputs.build }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Compare packaged version with upstream
+        id: check
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT: ${{ github.event_name }}
+          ON_MAIN: ${{ github.ref == 'refs/heads/main' }}
+        run: |
+          set -euo pipefail
+          current=$(sed -n 's/^ARG MEDIATHEKVIEW_VERSION=//p' Dockerfile)
+          # Upstream also has legacy tags like "Version_12"; only plain x.y.z are releases.
+          latest=$(gh api --paginate "repos/$UPSTREAM_REPO/tags" --jq '.[].name' \
+            | grep -E '^[0-9]+\.[0-9]+\.[0-9]+$' | sort -V | tail -n1)
+          echo "Packaged: $current, upstream: $latest"
+
+          # The download server answers 200 with an HTML page for missing
+          # files, so look for an actual checksum instead of a status code.
+          published() {
+            # No grep -q: exiting early could SIGPIPE curl and trip pipefail.
+            curl -fsSL "$DOWNLOAD_URL/MediathekView-$1.tar.gz.SHA-512" | grep -E '^[0-9a-f]{128}' >/dev/null
+          }
+
+          version=$current
+          bump=false
+          newest=$(printf '%s\n' "$current" "$latest" | sort -V | tail -n1)
+          if [ "$ON_MAIN" = true ] && [ "$EVENT" != pull_request ] \
+              && [ "$latest" != "$current" ] && [ "$newest" = "$latest" ]; then
+            # The tag can appear before the binaries are uploaded; the next run retries.
+            if published "$latest-linux" && published "$latest-linux-aarch64"; then
+              version=$latest
+              bump=true
+            else
+              echo "::notice::$latest is tagged upstream, but its Linux builds aren't downloadable yet."
+            fi
+          fi
+
+          # Scheduled runs only build for a new upstream release; anything else
+          # (Dockerfile changes, base image bumps, manual runs) rebuilds.
+          build=true
+          if [ "$EVENT" = schedule ] && [ "$bump" = false ]; then
+            build=false
+          fi
+
+          {
+            echo "version=$version"
+            echo "bump=$bump"
+            echo "build=$build"
+          } >> "$GITHUB_OUTPUT"
+
+  build:
+    needs: check
+    if: needs.check.outputs.build == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    env:
+      VERSION: ${{ needs.check.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Set MediathekView version
+        run: sed -i "s/^ARG MEDIATHEKVIEW_VERSION=.*/ARG MEDIATHEKVIEW_VERSION=$VERSION/" Dockerfile
+
+      - uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - name: Build amd64 image for testing
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          platforms: linux/amd64
+          load: true
+          tags: mediathekview:test
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      # Nobody reviews automatic releases, so at least make sure the app starts
+      # and stays up. The [/] keeps grep from matching its own command line.
+      - name: Smoke test
+        run: |
+          running() { docker exec smoke sh -c 'grep -qs "[/]opt/mediathekview/jre/bin/java" /proc/[0-9]*/cmdline'; }
+          docker run -d --name smoke mediathekview:test
+          for _ in $(seq 60); do
+            if docker exec smoke test -d /config/.mediathek3 && running; then
+              sleep 10
+              if running; then
+                echo "MediathekView is running."
+                docker logs smoke 2>&1 | tail -n 20
+                exit 0
+              fi
+              break
+            fi
+            sleep 2
+          done
+          echo "::error::MediathekView did not start."
+          docker logs smoke
+          exit 1
+
+      - name: Image metadata
+        id: meta
+        uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
+        with:
+          images: ${{ env.IMAGE }}
+          flavor: latest=false
+          tags: |
+            type=semver,pattern={{version}},value=${{ env.VERSION }}
+            type=semver,pattern={{major}}.{{minor}},value=${{ env.VERSION }}
+            type=semver,pattern={{major}},value=${{ env.VERSION }}
+            type=raw,value=latest
+
+      - name: Log in to GHCR
+        if: github.event_name != 'pull_request'
+        uses: docker/login-action@81c6f93d4bc991e510b342a00b419b3bb4efc5c6 # v4.7.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+
+      - name: Build and push multi-arch image
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          platforms: linux/amd64,linux/arm64
+          push: ${{ github.event_name != 'pull_request' }}
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          annotations: ${{ steps.meta.outputs.annotations }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+  release:
+    needs: [check, build]
+    if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      VERSION: ${{ needs.check.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      # Recording the version in the repo is also what keeps the scheduled
+      # trigger alive: GitHub disables it after 60 days without activity.
+      - name: Commit version bump
+        if: needs.check.outputs.bump == 'true'
+        run: |
+          sed -i "s/^ARG MEDIATHEKVIEW_VERSION=.*/ARG MEDIATHEKVIEW_VERSION=$VERSION/" Dockerfile
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git commit -am "MediathekView $VERSION"
+          git push
+
+      - name: Create GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          # Rebuilds of an already released version (base image bumps etc.)
+          # just refresh the image tags.
+          if gh release view "$VERSION" >/dev/null 2>&1; then
+            echo "Release $VERSION already exists."
+            exit 0
+          fi
+          # Upstream's changelog section for this version, if it has one.
+          changes=$(curl -fsSL "https://raw.githubusercontent.com/$UPSTREAM_REPO/$VERSION/CHANGELOG.md" \
+            | awk -v v="# **$VERSION**" '$0 == v {f=1; next} f && /^# / {exit} f' || true)
+          {
+            echo "MediathekView [$VERSION](https://github.com/$UPSTREAM_REPO/tree/$VERSION), packaged automatically."
+            echo
+            echo '```'
+            echo "docker pull ${IMAGE,,}:$VERSION"
+            echo '```'
+            if [ -n "$changes" ]; then
+              echo
+              echo "## Upstream changes"
+              echo
+              echo "$changes"
+            fi
+          } > notes.md
+          gh release create "$VERSION" --target "$(git rev-parse HEAD)" \
+            --title "MediathekView $VERSION" --notes-file notes.md

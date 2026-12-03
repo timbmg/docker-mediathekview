@@ -1,0 +1,13 @@
+services:
+  mediathekview:
+    image: ghcr.io/timbmg/docker-mediathekview:latest
+    restart: unless-stopped
+    ports:
+      - "5800:5800" # web UI
+    environment:
+      TZ: Europe/Berlin
+      USER_ID: 1000
+      GROUP_ID: 1000
+    volumes:
+      - ./config:/config
+      - ./downloads:/output
